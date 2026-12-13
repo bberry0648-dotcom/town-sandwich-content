@@ -34,6 +34,7 @@ async function api(path, body) {
     if (path === "/api/state") return SHARED.state;
     if (path === "/api/items") return SHARED.items;
     if (path === "/api/drafts/history") return SHARED.history;
+    if (path === "/api/search") return SHARED.search || { groups: {}, rows: [], events: null };
     throw new Error("공유본에 없는 자료예요");
   }
   const r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -882,16 +883,157 @@ function renderStore() {
   const cs = document.getElementById("copyShare"); if (cs) cs.onclick = () => copyText(S.share.url);
 }
 
+/* ---------------- 검색 분석 (네이버 검색광고 API · 최근 30일 검색수) ---------------- */
+const SG = { brand: "브랜드", jamsil: "잠실점", yeoksam: "역삼점", competitor: "경쟁 매장", group_order: "단체주문", region: "지역 샌드위치" };
+let SV = null, svGroup = "brand";
+const nf = (n) => (n == null ? "—" : n.toLocaleString("ko-KR"));
+function svIndex() {
+  const by = {}; SV.rows.forEach((r) => { (by[r.date] = by[r.date] || {})[r.keyword] = r; });
+  return { by, dates: Object.keys(by).sort() };
+}
+// 검색어 묶음 합계. '< 10'과 집계 없음은 더하지 않고 몇 개 빠졌는지 같이 돌려준다
+function svSum(day, kws, col) {
+  let n = 0, low = 0, any = false;
+  kws.forEach((k) => { const r = day?.[k]; if (!r) return;
+    (col ? [col] : ["pc", "mobile"]).forEach((c) => { if (r[c] != null) { n += r[c]; any = true; } else if (r[c + "_raw"]) low++; }); });
+  return { n: any ? n : null, low };
+}
+function svPrev(dates, d, minDays, maxDays) { // d 기준 minDays~maxDays 전 조회일 중 가장 가까운 것
+  const t = Date.parse(d); return dates.filter((x) => { const g = (t - Date.parse(x)) / 864e5; return g >= minDays && g <= maxDays; }).at(-1);
+}
+function svDelta(cur, prev) {
+  if (cur == null || prev == null) return `<span class="muted">비교 값 없음</span>`;
+  if (!prev) return `<span class="muted">이전 0</span>`;
+  const p = ((cur - prev) / prev) * 100;
+  return `<span class="${p > 0 ? "up" : p < 0 ? "down" : "muted"}">${p > 0 ? "▲" : p < 0 ? "▼" : ""} ${Math.abs(p).toFixed(1)}%</span>`;
+}
+function svCell(r, c) { return r ? (r[c] != null ? nf(r[c]) : r[c + "_raw"] ? "10 미만" : "집계 없음") : "—"; }
+function svBars(rows) {
+  const max = Math.max(1, ...rows.map((r) => r.n || 0));
+  return `<div class="bars">${rows.map((r) => `<div class="bar"><span>${esc(r.label)}</span><span class="track"><span class="fill${r.alt ? " alt" : ""}" style="width:${((r.n || 0) / max) * 100}%"></span></span><span class="n num">${r.n == null ? "10 미만" : nf(r.n)}</span></div>`).join("")}</div>`;
+}
+function svTrend(ix, kws) {
+  const pts = ix.dates.map((d) => ({ d, pc: svSum(ix.by[d], kws, "pc").n || 0, mo: svSum(ix.by[d], kws, "mobile").n || 0 }));
+  const max = Math.max(1, ...pts.map((p) => p.pc + p.mo));
+  const W = 640, H = 200, L = 8, B = 22, T = 18, cw = (W - L * 2) / Math.max(pts.length, 6), bw = Math.min(36, cw - 6);
+  const y = (v) => (H - T - B) * (v / max);
+  let g = `<line class="grid" x1="0" x2="${W}" y1="${H - B}" y2="${H - B}"/>`;
+  pts.forEach((p, i) => {
+    const x = L + i * cw + (cw - bw) / 2, hm = y(p.mo), hp = y(p.pc);
+    g += `<rect class="m-rc" x="${x}" y="${H - B - hm}" width="${bw}" height="${hm}"/><rect class="m-bl" x="${x}" y="${H - B - hm - hp}" width="${bw}" height="${hp}"/>
+      <text class="ax v" x="${x + bw / 2}" y="${H - B - hm - hp - 5}" text-anchor="middle">${nf(p.pc + p.mo)}</text>
+      <text class="ax" x="${x + bw / 2}" y="${H - 6}" text-anchor="middle">${md(p.d)}</text>
+      <rect class="hit" x="${x - 3}" y="0" width="${bw + 6}" height="${H}" data-tip="${md(p.d)} · PC ${nf(p.pc)} · 모바일 ${nf(p.mo)}"/>`;
+  });
+  return `<div class="svgwrap"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="조회일별 최근 30일 검색수">${g}</svg><div class="tip" hidden></div></div>`;
+}
+async function renderSearch() {
+  try { SV = await api("/api/search"); } catch (e) { app.innerHTML = `<section class="view"><div class="panel"><h2>검색 자료를 불러오지 못했어요</h2><p>${esc(e.message)}</p></div></section>`; return; }
+  const G = SV.groups, ix = svIndex(), d = ix.dates.at(-1), day = ix.by[d];
+  const sched = S.schedule?.search_registered;
+  const head = `<div class="dash-head"><div><h1>네이버 검색 분석</h1>
+      <p class="muted small">${d ? `${d} 조회 · 값은 조회일 기준 최근 30일 검색수(네이버 검색광고 API) · 조회 ${ix.dates.length}회 누적` : "아직 조회한 검색량이 없어요"}</p></div>
+    <div class="row">${chip(sched ? "매주 월 09:00 자동 조회" : "자동 조회 꺼짐", sched ? "ok" : "warn")}
+      ${SHARE ? "" : `<button class="btn sm" id="svCollect">지금 검색량 조회</button>`}</div></div><div id="svJob"></div>`;
+  if (!d) { app.innerHTML = `<section class="view">${head}<div class="panel"><p class="empty">첫 조회 뒤부터 그래프가 생겨요.</p></div></section>`; bindSearch(); return; }
+  const w = svPrev(ix.dates, d, 5, 10), m = svPrev(ix.dates, d, 25, 40);
+  const tot = (kws, dd = d, col) => svSum(ix.by[dd], kws, col).n;
+  const kpiD = (label, kws) => {
+    const v = tot(kws);
+    return `<div class="kpi accent"><span class="k-l">${label}</span><span class="k-v num">${nf(v)}</span>
+      <span class="k-s">전주 대비 ${w ? svDelta(v, tot(kws, w)) : `<span class="muted">값 쌓이는 중</span>`} · 전월 대비 ${m ? svDelta(v, tot(kws, m)) : `<span class="muted">값 쌓이는 중</span>`}</span></div>`;
+  };
+  const all = [...G.brand, ...G.jamsil, ...G.yeoksam];
+  const pc = tot(all, d, "pc"), mo = tot(all, d, "mobile");
+  const kwRows = (kws) => kws.map((k) => ({ label: k, n: svSum(day, [k]).n }));
+  // 마케팅 활동 전후: 활동일 직전 조회 vs 활동일+30일 이후 첫 조회 (최근 30일 값이라 30일이 지나야 활동 뒤 기간만 담김)
+  const evs = (SV.events || []).map((e) => {
+    const before = ix.dates.filter((x) => x < e.date).at(-1);
+    const after = ix.dates.find((x) => (Date.parse(x) - Date.parse(e.date)) / 864e5 >= 30);
+    const a = before && tot(all, before), b = after && tot(all, after);
+    const ready = new Date(Date.parse(e.date) + 30 * 864e5).toISOString().slice(0, 10);
+    return `<li><b>${esc(e.date)} · ${esc(e.channel)}${e.memo ? ` — ${esc(e.memo)}` : ""}</b>
+      <span>${before ? `전 ${md(before)} 조회 ${nf(a)}` : "활동 전 조회 값 없음"} → ${after ? `후 ${md(after)} 조회 ${nf(b)} (${svDelta(b, a)})` : `${ready} 이후 첫 조회부터 비교돼요`}
+      ${SHARE ? "" : `<button class="btn ghost sm" data-evdel="${e.id}">삭제</button>`}</span></li>`;
+  }).join("");
+  app.innerHTML = `<section class="view search">${head}
+  <div class="kpis">
+    ${kpiD("브랜드 '타운샌드위치'", G.brand)}
+    ${kpiD("잠실점 검색어 합계", G.jamsil)}
+    ${kpiD("역삼점 검색어 합계", G.yeoksam)}
+    ${kpiD("단체주문 검색어 합계", G.group_order)}
+    <div class="kpi"><span class="k-l">모바일 비중 (우리 검색어)</span><span class="k-v num">${pc + mo ? Math.round((mo / (pc + mo)) * 100) + "%" : "—"}</span><span class="k-s">PC ${nf(pc)} · 모바일 ${nf(mo)}</span></div>
+    <div class="kpi"><span class="k-l">비교 기준</span><span class="k-v num" style="font-size:20px">${w ? md(w) : "—"} / ${m ? md(m) : "—"}</span><span class="k-s">전주 / 전월 조회일</span></div>
+  </div>
+  <div class="panel"><div class="panel-head"><h2>검색량 추이</h2>
+      <select id="svGroup" aria-label="검색어 묶음">${Object.keys(G).map((k) => `<option value="${k}" ${k === svGroup ? "selected" : ""}>${SG[k] || k}</option>`).join("")}</select></div>
+    <div class="legend"><span><i class="sw" style="background:var(--s-bl)"></i>PC</span><span><i class="sw" style="background:var(--s-rc)"></i>모바일</span></div>
+    ${svTrend(ix, G[svGroup])}
+    <p class="small muted">막대 하나 = 그날 조회한 '최근 30일 검색수'. 매주 조회하므로 이웃한 막대끼리 기간이 3주씩 겹쳐요. 10회 미만 검색어는 합계에서 빠져요.</p></div>
+  <div class="dash-grid">
+    <div class="span-7 panel"><div class="panel-head"><h2>잠실점 vs 역삼점</h2><span class="label-fact">관찰</span></div>
+      ${svBars([{ label: "잠실점", n: tot(G.jamsil) }, { label: "역삼점", n: tot(G.yeoksam) }])}
+      <table class="cmp"><thead><tr><th>검색어</th><th>PC</th><th>모바일</th></tr></thead><tbody>
+      ${[...G.jamsil, ...G.yeoksam].map((k) => `<tr><td>${esc(k)}</td><td>${svCell(day[k], "pc")}</td><td>${svCell(day[k], "mobile")}</td></tr>`).join("")}</tbody></table></div>
+    <div class="span-5 panel"><div class="panel-head"><h2>경쟁 매장과 비교</h2><span class="label-fact">관찰</span></div>
+      ${svBars([{ label: "타운샌드위치", n: tot(G.brand) }, ...G.competitor.map((k) => ({ label: k, n: svSum(day, [k]).n, alt: 1 }))])}
+      <p class="small muted">경쟁 매장은 경쟁 매장 도감에 있는 곳. 매장 수·상권이 달라서 검색 규모만 비교해요.</p></div>
+  </div>
+  <div class="dash-grid">
+    <div class="span-7 panel"><div class="panel-head"><h2>PC · 모바일</h2></div>
+      <table class="cmp"><thead><tr><th>묶음</th><th>PC</th><th>모바일</th><th>모바일 비중</th></tr></thead><tbody>
+      ${Object.keys(G).map((g) => { const p = tot(G[g], d, "pc") || 0, q = tot(G[g], d, "mobile") || 0;
+        return `<tr><td>${SG[g] || g}</td><td>${nf(p)}</td><td>${nf(q)}</td><td>${p + q ? Math.round((q / (p + q)) * 100) + "%" : "—"}</td></tr>`; }).join("")}</tbody></table></div>
+    <div class="span-5 panel"><div class="panel-head"><h2>단체주문 검색어</h2></div>${svBars(kwRows(G.group_order))}
+      <h3 class="small muted">지역 샌드위치 검색</h3>${svBars(kwRows(G.region))}</div>
+  </div>
+  <div class="panel"><div class="panel-head"><h2>마케팅 활동 전후</h2><span class="small muted">우리 검색어(브랜드+잠실+역삼) 합계 기준</span></div>
+    ${SHARE ? `<p class="small muted">마케팅 활동 기록은 공개 사이트에 싣지 않아요. 맥 작업실에서 볼 수 있어요.</p>` : `
+    <form id="svEv" class="row"><input type="date" id="evDate" required aria-label="활동일">
+      <select id="evCh" aria-label="채널"><option>블로그 체험단</option><option>인스타그램</option><option>스레드</option><option>단체주문 홍보</option><option>기타</option></select>
+      <input id="evMemo" placeholder="메모 (선택)" maxlength="200" aria-label="메모"><button class="btn sm primary">활동 추가</button></form>
+    ${evs ? `<ul class="todo">${evs}</ul>` : `<p class="empty">기록한 활동이 없어요. 활동일을 넣으면 전후 검색량을 비교해요.</p>`}
+    <p class="small muted">이 기록은 맥 작업실에만 저장돼요(공개 사이트에 안 올라감).</p>`}</div>
+  <details class="panel"><summary>조회일별 원자료</summary>
+    <select id="svDay" aria-label="조회일">${[...ix.dates].reverse().map((x) => `<option>${x}</option>`).join("")}</select><div id="svRaw"></div></details>
+  </section>`;
+  bindSearch(ix);
+}
+function bindSearch(ix) {
+  bindChartTips();
+  const raw = () => { const dd = document.getElementById("svDay").value, day = ix.by[dd];
+    document.getElementById("svRaw").innerHTML = `<table class="cmp"><thead><tr><th>검색어</th><th>묶음</th><th>PC</th><th>모바일</th></tr></thead><tbody>
+      ${Object.entries(SV.groups).flatMap(([g, ks]) => ks.map((k) => `<tr><td>${esc(k)}</td><td>${SG[g] || g}</td><td>${svCell(day[k], "pc")}</td><td>${svCell(day[k], "mobile")}</td></tr>`)).join("")}</tbody></table>`; };
+  if (ix) { document.getElementById("svDay").onchange = raw; raw(); document.getElementById("svGroup").onchange = (e) => { svGroup = e.target.value; renderSearch(); }; }
+  const cb = document.getElementById("svCollect");
+  if (cb) cb.onclick = async () => {
+    try { const r = await api("/api/search/collect", {}); if (r.started === false) return toast(r.error || "이미 실행 중이에요"); }
+    catch (e) { return toast(e.message); }
+    cb.disabled = true; document.getElementById("svJob").innerHTML = `<div class="note small">네이버 검색광고 API로 조회 중이에요…</div>`;
+    for (;;) { await new Promise((r) => setTimeout(r, 1500)); const st = await api("/api/state").catch(() => null); if (st && !st.job.running) { S = st; break; } }
+    toast(S.job.error ? `조회 실패: ${S.job.error}` : "검색량을 저장했어요"); if (tab === "search") renderSearch();
+  };
+  const f = document.getElementById("svEv");
+  if (f) f.onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api("/api/search/event", { date: evDate.value, channel: evCh.value, memo: evMemo.value }); toast("활동을 기록했어요"); renderSearch(); }
+    catch (er) { toast(er.message); }
+  };
+  app.querySelectorAll("[data-evdel]").forEach((b) => b.onclick = async () => {
+    try { await api(`/api/search/event/${b.dataset.evdel}/delete`, {}); renderSearch(); } catch (er) { toast(er.message); }
+  });
+}
+
 /* ---------------- 탭 ---------------- */
 function render() {
   document.querySelectorAll("nav.tabs button").forEach((b) => b.setAttribute("aria-current", b.dataset.tab === tab ? "page" : "false"));
-  const r = ({ summary: renderSummary, items: renderItems, drafts: renderDrafts, store: renderStore })[tab]();
+  const r = ({ summary: renderSummary, items: renderItems, drafts: renderDrafts, store: renderStore, search: renderSearch })[tab]();
   renderJob();
   if (SHARE) Promise.resolve(r).then(lockDown);
 }
 function lockDown() {
   app.querySelectorAll("textarea, input").forEach((e) => { e.readOnly = true; if (e.type === "file") e.disabled = true; });
-  app.querySelectorAll("select").forEach((e) => { if (!e.closest(".filters") && e.id !== "rangeSel") e.disabled = true; });
+  app.querySelectorAll("select").forEach((e) => { if (!e.closest(".filters") && !["rangeSel", "svGroup", "svDay"].includes(e.id)) e.disabled = true; });
   app.querySelectorAll(".filters input").forEach((e) => { e.readOnly = false; });
   app.querySelectorAll("button, label.btn").forEach((b) => {
     if (!b.matches("[data-go], [data-copy-body], [data-copy-title], [data-copy-old], .kpi")) b.hidden = true;
@@ -911,7 +1053,7 @@ app.addEventListener("click", (e) => { const g = e.target.closest("[data-go]"); 
     document.body.classList.add("share");
     document.getElementById("runBtn").hidden = true;
   }
-  const h = location.hash.slice(1); if (["summary", "items", "drafts", "store"].includes(h)) tab = h;
+  const h = location.hash.slice(1); if (["summary", "items", "drafts", "store", "search"].includes(h)) tab = h;
   try { S = await api("/api/state"); }
   catch (e) { app.innerHTML = `<div class="panel"><h2>연결할 수 없어요</h2><p>${esc(e.message)}</p><p class="small muted">맥에서 서버가 켜져 있는지 확인해 주세요.</p></div>`; return; }
   if (RANGE.key !== "latest") {
